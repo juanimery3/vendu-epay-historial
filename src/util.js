@@ -72,6 +72,18 @@ export function numero(s) {
   return Number.isFinite(n) ? n : null;
 }
 
+/**
+ * Un número que cabe en una columna numeric(precision, escala), o null si no cabe. Un valor fuera de rango de la API
+ * (por ejemplo un monto con los separadores corridos) hacía fallar el lote entero con "numeric field overflow" y la
+ * tarea dejaba de cargar todo lo demás. Ahora esa celda queda vacía y el valor se anota en `fuera` para el resumen.
+ */
+export function enRango(n, precision, escala, fuera, campo, id) {
+  if (n === null || Math.abs(n) < 10 ** (precision - escala)) return n;
+  fuera.total = (fuera.total || 0) + 1;
+  if (fuera.ejemplos.length < 5) fuera.ejemplos.push(`${campo}=${n} (${id})`);
+  return null;
+}
+
 /** Fecha YYYY-MM-DD en Caracas (UTC−4 fijo), desplazada en días. */
 export function diaCaracas(desplazamientoDias = 0) {
   return new Date(Date.now() - 4 * 3600_000 + desplazamientoDias * 86_400_000).toISOString().slice(0, 10);

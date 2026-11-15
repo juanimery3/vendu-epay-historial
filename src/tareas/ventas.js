@@ -1,7 +1,7 @@
 // Ventas y pagos una por una, y existencias por canal. Todo por API: no inicia sesión en el portal.
 
 import { insertarLote } from "../db.js";
-import { diaCaracas, enParalelo, numero } from "../util.js";
+import { diaCaracas, enParalelo, enRango, numero } from "../util.js";
 
 const COLUMNAS_VENTAS = [
   "cuenta", "venta_id", "maquina_id", "uid", "codigo_interno", "fecha", "producto_id",
@@ -42,6 +42,7 @@ async function maquinasConUid(db, epay) {
 export async function cargarVentasYPagos(db, epay, meses) {
   const maquinas = await maquinasConUid(db, epay);
   const t = { ventas_recibidas: 0, ventas_nuevas: 0, pagos_recibidos: 0, pagos_nuevos: 0, fallos: 0 };
+  const fuera = { total: 0, ejemplos: [] };
 
   await enParalelo(maquinas, 4, async (maq) => {
     for (const { anio, mes } of meses) {
@@ -58,13 +59,17 @@ export async function cargarVentasYPagos(db, epay, meses) {
         .map((v) => [
           epay.cuenta, Number(v.rowid), maq.maquina_id, maq.uid,
           (String(v.descr ?? "").match(/\(([^()]+)\)\s*$/) || [])[1]?.trim() || null, // "Compra  (I03-IND01)"
-          utc(v.fecha), Number(v.producto) || null, numero(v.monto), numero(v.usd), numero(v.tasa),
+          utc(v.fecha), Number(v.producto) || null,
+          enRango(numero(v.monto), 14, 2, fuera, "venta.monto", `${maq.maquina_id}/${v.rowid}`),
+          enRango(numero(v.usd), 12, 2, fuera, "venta.usd", `${maq.maquina_id}/${v.rowid}`),
+          enRango(numero(v.tasa), 14, 4, fuera, "venta.tasa", `${maq.maquina_id}/${v.rowid}`),
           Number(v.usuario) || null, v.tid ?? null, v.descr ?? null,
         ]);
       const filasPagos = (Array.isArray(pagos) ? pagos : [])
         .filter((p) => FECHA_API.test(String(p.fecha)) && Number(p.rowid) > 0)
         .map((p) => [
-          epay.cuenta, Number(p.rowid), maq.maquina_id, maq.uid, utc(p.fecha), numero(p.monto),
+          epay.cuenta, Number(p.rowid), maq.maquina_id, maq.uid, utc(p.fecha),
+          enRango(numero(p.monto), 14, 2, fuera, "pago.monto", `${maq.maquina_id}/${p.rowid}`),
           p.medio ?? null, MEDIOS[p.medio] ?? (p.medio ? `código ${p.medio}` : null),
           p.ref || null, p.ref2 || null, Number(p.usuario) || null,
         ]);
@@ -78,13 +83,14 @@ export async function cargarVentasYPagos(db, epay, meses) {
       t.pagos_nuevos += pagosNuevos;
     }
   });
-  return { maquinas: maquinas.length, ...t };
+  return { maquinas: maquinas.length, ...t, ...(fuera.total ? { fuera_de_rango: fuera.total, ejemplos: fuera.ejemplos } : {}) };
 }
 
 /** Foto de existencias por canal de cada máquina; borra los canales que ya no trae la API. */
 export async function cargarCanales(db, epay) {
   const maquinas = await maquinasConUid(db, epay);
   let canales = 0, fallos = 0;
+  const fuera = { total: 0, ejemplos: [] };
   await enParalelo(maquinas, 4, async (maq) => {
     let lista;
     try {
@@ -96,7 +102,10 @@ export async function cargarCanales(db, epay) {
     if (!Array.isArray(lista)) return;
     const filas = lista.filter((c) => Number(c.rowid) > 0).map((c) => [
       epay.cuenta, Number(c.rowid), maq.maquina_id, c.codigo ?? null, c.valor ?? null,
-      Number(c.producto) || null, c.activo === "1", numero(c.cantidad), numero(c.minimo), numero(c.maximo),
+      Number(c.producto) || null, c.activo === "1",
+      enRango(numero(c.cantidad), 10, 2, fuera, "canal.cantidad", `${maq.maquina_id}/${c.rowid}`),
+      enRango(numero(c.minimo), 10, 2, fuera, "canal.minimo", `${maq.maquina_id}/${c.rowid}`),
+      enRango(numero(c.maximo), 10, 2, fuera, "canal.maximo", `${maq.maquina_id}/${c.rowid}`),
     ]);
     const actualizados = await insertarLote(db, "epay.canales", COLUMNAS_CANALES, filas,
       `(cuenta, canal_id) do update set maquina_id = excluded.maquina_id, codigo = excluded.codigo,
@@ -108,7 +117,7 @@ export async function cargarCanales(db, epay) {
     );
     canales += actualizados;
   });
-  return { canales, fallos_canales: fallos };
+  return { canales, fallos_canales: fallos, ...(fuera.total ? { canales_fuera_de_rango: fuera.total, ejemplos_canales: fuera.ejemplos } : {}) };
 }
 
 export async function tareaVentas(db, epay) {
