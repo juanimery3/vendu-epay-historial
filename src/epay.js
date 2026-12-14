@@ -6,6 +6,52 @@ import { camposFormulario, esLogin, limpiar, parseTabla } from "./util.js";
 const BASE = "https://www.epay.uno";
 const UA = "Mozilla/5.0 (Vendu-Historial/1.0)";
 
+// ── Freno global (todas las cuentas juntas) ───────────────────────────────────
+// epay.uno se quejó del volumen de consultas: una sola llamada a la vez y al menos
+// EPAY_MIN_GAP_MS entre llamadas (default 1 s), sin importar cuántos trabajadores pidan en paralelo.
+const GAP_MS = Math.max(200, Number(process.env.EPAY_MIN_GAP_MS) || 1000);
+// Tras CORTE_FALLOS fallos seguidos se deja de llamar a epay en esta corrida (nunca recorrer la flota fallando).
+const CORTE_FALLOS = Math.max(1, Number(process.env.EPAY_CORTE_FALLOS) || 5);
+let cola = Promise.resolve();
+let ultimaLlamada = 0;
+let fallosSeguidos = 0;
+export const freno = { llamadas: 0, fallos: 0, cortado: false, errores: [] };
+
+export class CorteEpay extends Error {}
+
+function anotarError(msg) {
+  if (freno.errores.length < 5 && !freno.errores.includes(msg)) freno.errores.push(msg);
+}
+
+/** Pasa `fn` por la cola global: una llamada a la vez y con pausa mínima entre llamadas. */
+function enCola(fn) {
+  const turno = cola.then(async () => {
+    if (freno.cortado) throw new CorteEpay(`corte: ${CORTE_FALLOS} fallos seguidos, no se llama más a epay`);
+    const espera = ultimaLlamada + GAP_MS - Date.now();
+    if (espera > 0) await new Promise((r) => setTimeout(r, espera));
+    ultimaLlamada = Date.now();
+    freno.llamadas++;
+    return fn();
+  });
+  cola = turno.catch(() => {});
+  return turno;
+}
+
+/** Cuenta el resultado de una llamada: los fallos seguidos disparan el corte. */
+function resultado(ok, motivo) {
+  if (ok) {
+    fallosSeguidos = 0;
+    return;
+  }
+  freno.fallos++;
+  fallosSeguidos++;
+  if (motivo) anotarError(motivo);
+  if (fallosSeguidos >= CORTE_FALLOS && !freno.cortado) {
+    freno.cortado = true;
+    anotarError(`corte tras ${CORTE_FALLOS} fallos seguidos`);
+  }
+}
+
 export class Epay {
   constructor({ cuenta, usuario, clave, token }) {
     this.cuenta = cuenta;
@@ -14,9 +60,15 @@ export class Epay {
     this.token = token;
     this.cookies = new Map();
     this.logins = 0; // se informa en cada corrida: la meta es depender lo menos posible del portal
+    this.loginFallido = false; // si el login falla una vez, no se reintenta en esta corrida
+    this.ultimoLogin = 0;
   }
 
-  async #pedir(ruta, { form, redirect = "follow" } = {}) {
+  #pedir(ruta, opciones = {}) {
+    return enCola(() => this.#fetch(ruta, opciones));
+  }
+
+  async #fetch(ruta, { form, redirect = "follow" } = {}) {
     const res = await fetch(BASE + ruta, {
       method: form ? "POST" : "GET",
       headers: {
@@ -38,15 +90,29 @@ export class Epay {
 
   async login() {
     if (!this.usuario || !this.clave) throw new Error("faltan credenciales");
+    // Nunca reintentar logins en bucle: uno fallido detiene el portal para esta cuenta en la corrida,
+    // y como máximo un login cada 10 min (una corrida no debería necesitar más de uno).
+    if (this.loginFallido) throw new Error("login ya falló en esta corrida");
+    if (this.ultimoLogin && Date.now() - this.ultimoLogin < 10 * 60_000) {
+      throw new Error("sesión rechazada dos veces en menos de 10 min; no se vuelve a iniciar sesión");
+    }
     this.logins++;
-    await this.#pedir("/login.php", { redirect: "manual" }); // siembra PHPSESSID
-    // "enviar" es el botón del formulario: login.php exige isset($_POST['enviar']).
-    const res = await this.#pedir("/login.php", {
-      redirect: "manual",
-      form: { user: this.usuario, pass: this.clave, location: "/cliente.php", enviar: "Entrar" },
-    });
-    const ok = (res.status >= 300 && res.status < 400) || (res.status === 200 && !esLogin(await res.text()));
-    if (!ok) throw new Error("login rechazado por epay.uno");
+    this.ultimoLogin = Date.now();
+    try {
+      // Siembra PHPSESSID y lee el token csrf: desde el 12/14-12-2026 login.php exige el campo oculto 'csrf'.
+      const semilla = await this.#pedir("/login.php", { redirect: "manual" });
+      const csrf = /name=["']csrf["'][^>]*value=["']([^"']+)["']/i.exec(await semilla.text())?.[1];
+      // "enviar" es el botón del formulario: login.php exige isset($_POST['enviar']).
+      const form = { user: this.usuario, pass: this.clave, location: "/cliente.php", enviar: "Entrar" };
+      if (csrf) form.csrf = csrf;
+      const res = await this.#pedir("/login.php", { redirect: "manual", form });
+      const ok = (res.status >= 300 && res.status < 400) || (res.status === 200 && !esLogin(await res.text()));
+      resultado(ok, ok ? null : `login rechazado (HTTP ${res.status}${csrf ? "" : ", sin csrf"})`);
+      if (!ok) throw new Error("login rechazado por epay.uno");
+    } catch (e) {
+      this.loginFallido = true;
+      throw e;
+    }
   }
 
   // Un solo login compartido: dos logins simultáneos se invalidan la sesión entre sí.
@@ -67,22 +133,50 @@ export class Epay {
     for (let intento = 0; intento < 2; intento++) {
       const sesion = this.#asegurarSesion();
       await sesion;
-      const res = await this.#pedir(ruta, { form });
-      if (!res.ok) throw new Error(`HTTP ${res.status} en ${ruta.split("?")[0]}`);
+      const pagina = ruta.split("?")[0];
+      let res;
+      try {
+        res = await this.#pedir(ruta, { form });
+      } catch (e) {
+        if (!(e instanceof CorteEpay)) resultado(false, `${pagina}: ${String(e?.message ?? e).slice(0, 80)}`);
+        throw e;
+      }
+      if (!res.ok) {
+        resultado(false, `HTTP ${res.status} en ${pagina}`);
+        throw new Error(`HTTP ${res.status} en ${pagina}`);
+      }
       const html = await res.text();
-      if (!esLogin(html)) return html;
+      if (!esLogin(html)) {
+        resultado(true);
+        return html;
+      }
       if (this.#sesion === sesion) this.#sesion = null;
     }
+    resultado(false, `sesión rechazada en ${ruta.split("?")[0]}`);
     throw new Error(`sesión rechazada en ${ruta.split("?")[0]}`);
   }
 
   async #api(parametros) {
-    const res = await this.#pedir("/api/?" + new URLSearchParams(parametros));
-    if (!res.ok) throw new Error(`API HTTP ${res.status}`);
+    let res;
+    try {
+      res = await this.#pedir("/api/?" + new URLSearchParams(parametros));
+    } catch (e) {
+      if (!(e instanceof CorteEpay)) resultado(false, `e=${parametros.e}: ${String(e?.message ?? e).slice(0, 80)}`);
+      throw e;
+    }
+    if (!res.ok) {
+      resultado(false, `e=${parametros.e}: HTTP ${res.status}`);
+      throw new Error(`API HTTP ${res.status}`);
+    }
     const texto = await res.text();
     try {
-      return JSON.parse(texto);
+      const datos = JSON.parse(texto);
+      resultado(true);
+      return datos;
     } catch {
+      // Guardar solo una pista corta del cuerpo (ej. página de Cloudflare), nunca datos.
+      const pista = /<title>([^<]{0,60})/i.exec(texto)?.[1]?.trim() || texto.slice(0, 40).replace(/\s+/g, " ");
+      resultado(false, `e=${parametros.e}: no JSON (${pista})`);
       throw new Error(`la API e=${parametros.e} no devolvió JSON`);
     }
   }

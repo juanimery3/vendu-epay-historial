@@ -14,7 +14,7 @@
 
 import { readFile } from "node:fs/promises";
 import { conectar } from "./db.js";
-import { Epay } from "./epay.js";
+import { Epay, freno } from "./epay.js";
 import { tareaCierres } from "./tareas/cierres.js";
 import { tareaClientes } from "./tareas/clientes.js";
 import { tareaEstatus } from "./tareas/estatus.js";
@@ -87,15 +87,25 @@ async function main() {
       configuradas++;
       const inicio = new Date();
       const epay = new Epay(c);
+      const antes = { llamadas: freno.llamadas, fallos: freno.fallos, errores: freno.errores.length };
       let ok = true, resumen;
       try {
         resumen = await TAREAS[tarea](db, epay);
       } catch (e) {
         ok = false;
-        fallidas++;
         resumen = { error: String(e?.message ?? e).slice(0, 200) };
       }
+      // ok real: falla si se cortó la corrida o si fallaron más del 10% de las llamadas a epay.
+      const llamadas = freno.llamadas - antes.llamadas;
+      const fallos = freno.fallos - antes.fallos;
+      if (freno.cortado || (llamadas > 0 && fallos / llamadas > 0.1)) ok = false;
+      if (!ok) fallidas++;
       resumen.logins = epay.logins;
+      resumen.llamadas = llamadas;
+      resumen.fallos_epay = fallos;
+      if (freno.cortado) resumen.cortada = true;
+      const errores = freno.errores.slice(antes.errores);
+      if (errores.length) resumen.errores_epay = errores;
       const segundos = ((Date.now() - inicio.getTime()) / 1000).toFixed(1);
       console.log(`${c.cuenta} · ${tarea} · ${ok ? "ok" : "ERROR"} · ${segundos} s · ${JSON.stringify(resumen)}`);
       await db.query(
